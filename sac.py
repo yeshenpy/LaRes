@@ -314,7 +314,11 @@ class sac_agent:
             target_param.data.copy_(param.data)
 
 
-    def _initial_exploration_and_store(self, bufer, reward_function_pop, reward_input_name_pop, exploration_policy='gaussian'):
+    def _initial_exploration_and_store(
+        self, bufer, reward_function_pop, reward_input_name_pop,
+        exploration_policy='gaussian', *, include_env_reward=True,
+    ):
+        """Store one reward per candidate, plus the environment reward for the optional SAC worker."""
         # get the action information of the environment
         obs,_ = self.env.reset()
 
@@ -346,7 +350,8 @@ class sac_agent:
                     print("Error in reward function", e)
                     other_rewards.append(0.0)
 
-            other_rewards.append(reward)
+            if include_env_reward:
+                other_rewards.append(reward)
             # store the episodes
             bufer.add(org_info, obs, action, other_rewards, obs_, float(done))
             #buffer.add(org_info, obs, action, other_rewards, obs_, float(done))

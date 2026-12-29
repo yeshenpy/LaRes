@@ -523,7 +523,10 @@ if __name__ == '__main__':
     #assert  1 == 2
 
     #print("???????????==============")
-    reward_function_pop, reward_input_name_pop, reward_string_pop, responses_list = get_reward_functions("./logs/" + name , LLM_generate_num, args, temp_org_info, None, initial_system, initial_user, task_description, input_dict_string, code_output_tip)
+    reward_function_pop, reward_input_name_pop, reward_string_pop, responses_list = get_reward_functions(
+        "./logs/" + name, LLM_generate_num, args, temp_org_info, None, initial_system,
+        initial_user, task_description, input_dict_string, code_output_tip, real_num=args.pop_size,
+    )
 
 
     # before the official training, do the initial exploration to add episodes into the replay buffer
@@ -531,7 +534,10 @@ if __name__ == '__main__':
     All_buffer = replay_buffer(args.buffer_size)
     previous_print = 0
     previous_LLM = 0
-    sac_trainer._initial_exploration_and_store(All_buffer, reward_function_pop, reward_input_name_pop, exploration_policy=args.init_exploration_policy)
+    sac_trainer._initial_exploration_and_store(
+        All_buffer, reward_function_pop, reward_input_name_pop,
+        exploration_policy=args.init_exploration_policy, include_env_reward=False,
+    )
 
     worker_pop = []
     for p_id in range(len(all_individual)):
@@ -723,7 +729,6 @@ if __name__ == '__main__':
                 if args.buffer_transfer == 1:
                     for index_index, rf in enumerate(reward_function_pop):
                         other_rewards.append(reward_list[best_code_index])
-                    other_rewards.append(reward_list[best_code_index])
                 elif args.buffer_transfer == 0:
                     for index_index, rf in enumerate(reward_function_pop):
                         if index_index in Nan_Net:
