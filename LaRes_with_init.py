@@ -18,6 +18,7 @@ torch.set_num_threads(cpu_num)
 import numpy as np
 import random
 from arguments import get_args
+from reward_scaling import RewardTransform, update_reward_transforms
 from sac import sac_agent
 def file_to_string(filename):
     with open(filename, 'r') as file:
@@ -42,7 +43,7 @@ Reward_recorder = reward_recorder(10)
 Success_recorder = reward_recorder(10)
 
 
-def evluate(current_index, env, Nan_Net,  actor_net, args, buffer, reward_function_pop, reward_input_name_pop, responses_list, dir_path, LLM_iter, reward_string_pop,project_name, Final_reward_scale, Final_reward_mu_elite,Final_reward_mu_new):
+def evluate(current_index, env, Nan_Net,  actor_net, args, buffer, reward_function_pop, reward_input_name_pop, responses_list, dir_path, LLM_iter, reward_string_pop,project_name, reward_transforms):
     ep_steps = 0
     ep_reward = 0
     done = False
@@ -83,8 +84,7 @@ def evluate(current_index, env, Nan_Net,  actor_net, args, buffer, reward_functi
                 input.append(org_info[name])
             while True:
                 try:
-                   # other_rewards.append(rf(*input)[0]*Final_reward_scale[index_index])
-                    other_rewards.append((rf(*input)[0] - Final_reward_mu_new[index_index]) * Final_reward_scale[index_index] + Final_reward_mu_elite)
+                    other_rewards.append(reward_transforms[index_index](rf(*input)[0]))
                     break
                 except Exception as e:
 
@@ -455,13 +455,7 @@ if __name__ == '__main__':
     TS = ThompsonSampling(len(pop), args.c, args.windows_length)
 
     reset_ucb_time_steps = 0
-    Final_reward_scale = []
-    Final_reward_mu_new = []
-    for _ in range(args.pop_size+1):
-        Final_reward_scale.append(1.0)
-        Final_reward_mu_new.append(0.0)
-
-    Final_reward_mu_elite = 0.0
+    reward_transforms = [RewardTransform() for _ in reward_function_pop]
 
     RL_inter_num = 0
     EA_inter_num = 0
@@ -597,12 +591,18 @@ if __name__ == '__main__':
 
                 new_reward_list_dict[args.pop_size].append(reward_list[-1])
 
-            Elite_reward_scale = []
             expert_reward_std = np.std(reward_list_dict[args.pop_size])
             best_reward_std =  np.std(reward_list_dict[int(best_code_index)])
-            Final_reward_mu_elite = np.mean(reward_list_dict[int(best_code_index)])
+            best_reward_mean = np.mean(reward_list_dict[int(best_code_index)])
+            new_stats = {
+                i: (np.mean(values), np.std(values))
+                for i, values in new_reward_list_dict.items()
+            }
+            reward_transforms = update_reward_transforms(
+                reward_transforms, no_elite_list, new_stats, best_reward_mean, best_reward_std
+            )
             our_wandb.log({'Scale/Individual_elite_std': best_reward_std,
-                            'Scale/Individual_elite_mean': Final_reward_mu_elite, 'time_steps': global_timesteps})
+                            'Scale/Individual_elite_mean': best_reward_mean, 'time_steps': global_timesteps})
             for ___ in range(len(pop)+1):
                 if len(reward_list_dict[___]) == 0:
                     continue
@@ -611,15 +611,9 @@ if __name__ == '__main__':
                 curr_min = np.min(reward_list_dict[___])
                 curr_mean = np.mean(reward_list_dict[___])
 
-                new_std_dev = np.std(new_reward_list_dict[___])
+                new_curr_mean, new_std_dev = new_stats[___]
                 new_curr_max =  np.max(new_reward_list_dict[___])
                 new_curr_min = np.min(new_reward_list_dict[___])
-                new_curr_mean = np.mean(new_reward_list_dict[___])
-
-
-                Final_reward_mu_new[___] = new_curr_mean
-
-                Elite_reward_scale.append(best_reward_std/new_std_dev)
 
                 our_wandb.log({'Scale/Individual_'+ str(___) + "_Reward_std": std_dev, 'Scale/Individual_'+ str(___) + "_Reward_mean": curr_mean,'Scale/Individual_'+ str(___) + "_Reward_max": curr_max, 'Scale/Individual_'+ str(___) + "_Reward_min": curr_min,'time_steps': global_timesteps})
                 our_wandb.log({'Scale/scale_elite_'+ str(___) + "_std": best_reward_std/new_std_dev, 'Scale/scale_expert'+ str(___) + "_std": expert_reward_std/new_std_dev, 'Scale/scale_pre_and_new' + str(___) + "_std": std_dev/new_std_dev,'Scale/Individual_' + str(___) + "_New_Reward_std": new_std_dev,
@@ -629,13 +623,6 @@ if __name__ == '__main__':
 
             # data refresh
             print("Refresh all data start.....")
-            Final_reward_scale = Elite_reward_scale
-
-            # for all elites，do not scale
-            for iiii in elite_index_list:
-                Final_reward_mu_new[iiii] = Final_reward_mu_elite
-                Final_reward_scale[iiii] =  1.0
-
             for data_index, single_data in enumerate(All_buffer.storge):
                 org_info, obs, action, reward_list, obs_, done = single_data
                 other_rewards = []
@@ -655,10 +642,10 @@ if __name__ == '__main__':
                             for input_name in reward_input_name_pop[index_index]:
                                 input.append(org_info[input_name])
                             try:
-                                other_rewards.append((rf(*input)[0] - Final_reward_mu_new[index_index])* Final_reward_scale[index_index] + Final_reward_mu_elite)
+                                other_rewards.append(reward_transforms[index_index](rf(*input)[0]))
                             except Exception as e:
                                 print("!!!! Big error !!! Data refresh error", e)
-                                print(index_index, Final_reward_scale)
+                                print(index_index, reward_transforms[index_index])
                                 print(Nan_Net)
                                 exit()
                                 Nan_Net.append(index_index)
@@ -720,7 +707,7 @@ if __name__ == '__main__':
             times_recorder[worker_idx] = times_recorder[worker_idx]  + 1
             total_inter_num +=1
 
-            ep_reward, ep_steps, data_list, success = evluate(worker_idx, env, Nan_Net, ea_agent.actor_net, args, All_buffer, reward_function_pop, reward_input_name_pop, responses_list, "./logs/" + name , LLM_generate_num, reward_string_pop, name, Final_reward_scale, Final_reward_mu_elite,Final_reward_mu_new)
+            ep_reward, ep_steps, data_list, success = evluate(worker_idx, env, Nan_Net, ea_agent.actor_net, args, All_buffer, reward_function_pop, reward_input_name_pop, responses_list, "./logs/" + name , LLM_generate_num, reward_string_pop, name, reward_transforms)
             if ep_reward is None:
                 Nan_Net.append(worker_idx)
                 continue
@@ -732,7 +719,7 @@ if __name__ == '__main__':
             temp_best.append(ep_reward)
             print(worker_idx, " worker ",ep_reward)
 
-        rl_ep_reward, ep_steps, data_list, success = evluate(len(pop), env,Nan_Net, sac_trainer.actor_net, args, All_buffer, reward_function_pop, reward_input_name_pop, responses_list, "./logs/" + name , LLM_generate_num, reward_string_pop, name, Final_reward_scale, Final_reward_mu_elite,Final_reward_mu_new)
+        rl_ep_reward, ep_steps, data_list, success = evluate(len(pop), env,Nan_Net, sac_trainer.actor_net, args, All_buffer, reward_function_pop, reward_input_name_pop, responses_list, "./logs/" + name , LLM_generate_num, reward_string_pop, name, reward_transforms)
         RL_inter_num +=1
         all_data_list += data_list
         total_ep_reward += ep_steps
