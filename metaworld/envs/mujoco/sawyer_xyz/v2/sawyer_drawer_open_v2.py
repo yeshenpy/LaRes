@@ -57,6 +57,18 @@ class SawyerDrawerOpenEnvV2(SawyerXYZEnv):
     def model_name(self):
         return full_v2_path_for("sawyer_xyz/sawyer_drawer.xml")
 
+    def get_dict(self):
+        """Return a snapshot of the reward inputs for the most recent step."""
+        if self.curr_path_length == 0 or self._did_see_sim_exception:
+            raise RuntimeError("get_dict() requires a successful step after reset")
+        return {
+            "handle": self.obs[4:7].copy(),
+            "_target_pos": self._target_pos.copy(),
+            "gripper": self.obs[:3].copy(),
+            "init_tcp": self.init_tcp.copy(),
+            "actions": np.array(self.action, copy=True),
+        }
+
     @_assert_task_is_set
     def evaluate_state(self, obs, action):
         (

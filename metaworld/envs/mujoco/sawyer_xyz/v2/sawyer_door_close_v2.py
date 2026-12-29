@@ -84,6 +84,19 @@ class SawyerDoorCloseEnvV2(SawyerXYZEnv):
 
         return self._get_obs()
 
+    def get_dict(self):
+        """Return a snapshot of the reward inputs for the most recent step."""
+        if self.curr_path_length == 0 or self._did_see_sim_exception:
+            raise RuntimeError("get_dict() requires a successful step after reset")
+        return {
+            "actions": np.array(self.action, copy=True),
+            "tcp": self.tcp_center,
+            "target": self._target_pos.copy(),
+            "obj": self.obs[4:7].copy(),
+            "obj_init_pos": self.obj_init_pos.copy(),
+            "hand_init_pos": self.hand_init_pos.copy(),
+        }
+
     @_assert_task_is_set
     def evaluate_state(self, obs, action):
         reward, obj_to_target, in_place = self.compute_reward(action, obs)

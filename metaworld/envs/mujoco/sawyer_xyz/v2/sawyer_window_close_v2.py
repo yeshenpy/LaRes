@@ -69,6 +69,17 @@ class SawyerWindowCloseEnvV2(SawyerXYZEnv):
     def model_name(self):
         return full_v2_path_for("sawyer_xyz/sawyer_window_horizontal.xml")
 
+    def get_dict(self):
+        """Return a snapshot of the reward inputs for the most recent step."""
+        if self.curr_path_length == 0 or self._did_see_sim_exception:
+            raise RuntimeError("get_dict() requires a successful step after reset")
+        return {
+            "tcp": self.tcp_center,
+            "obj": self._get_pos_objects(),
+            "target": self._target_pos.copy(),
+            "actions": np.array(self.action, copy=True),
+        }
+
     @_assert_task_is_set
     def evaluate_state(self, obs, action):
         (

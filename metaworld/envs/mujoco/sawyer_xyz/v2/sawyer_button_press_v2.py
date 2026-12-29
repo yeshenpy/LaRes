@@ -47,6 +47,18 @@ class SawyerButtonPressEnvV2(SawyerXYZEnv):
     def model_name(self):
         return full_v2_path_for("sawyer_xyz/sawyer_button_press.xml")
 
+    def get_dict(self):
+        """Return a snapshot of the reward inputs for the most recent step."""
+        if self.curr_path_length == 0 or self._did_see_sim_exception:
+            raise RuntimeError("get_dict() requires a successful step after reset")
+        return {
+            "tcp": self.tcp_center,
+            "init_tcp": self.init_tcp.copy(),
+            "target_pos": self._target_pos.copy(),
+            "current_pos": self.obs[4:7].copy(),
+            "action": np.array(self.action, copy=True),
+        }
+
     @_assert_task_is_set
     def evaluate_state(self, obs, action):
         (
