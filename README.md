@@ -14,6 +14,17 @@
 
 **LaRes is currently the most sample-efficient reward generation method :trophy: and also the state-of-the-art approach in [Evolutionary Reinforcement Learning (ERL)](https://github.com/yeshenpy/Awesome-Evolutionary-Reinforcement-Learning)**. (Only CPU is enough!)
 
+> [!IMPORTANT]
+> **PyTorch Version Requirement**
+>
+> LaRes requires PyTorch 1.4.0 for reproduction.
+> Newer versions of PyTorch may introduce compatibility
+> issues with the original SAC implementation due to
+> changes in autograd behavior.
+>
+> We strongly recommend using the specified version
+> to reproduce our experiments.
+
 ## 📋 Table of Contents
 
 - [Overview](#overview)
