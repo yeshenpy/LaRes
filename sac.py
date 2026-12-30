@@ -1,9 +1,11 @@
 import time
+import math
 
 import numpy as np
 import torch
 from models import flatten_mlp, tanh_gaussian_actor
 from replay_buffer import replay_buffer
+from training_utils import candidate_reward, rollout_rewards
 from datetime import datetime
 import copy, os
 from torch.distributions.normal import Normal
@@ -316,9 +318,11 @@ class sac_agent:
 
     def _initial_exploration_and_store(
         self, bufer, reward_function_pop, reward_input_name_pop,
-        exploration_policy='gaussian', *, include_env_reward=True,
+        exploration_policy='gaussian', *, include_env_reward=True, invalid=None,
     ):
         """Store one reward per candidate, plus the environment reward for the optional SAC worker."""
+        if invalid is None:
+            invalid = []
         # get the action information of the environment
         obs,_ = self.env.reset()
 
@@ -338,18 +342,7 @@ class sac_agent:
             obs_, reward, done, _ = self.env.step(self.action_max * action)
             org_info = self.env._env.get_dict()
 
-            other_rewards = []
-            for index_index, rf in enumerate(reward_function_pop):
-
-                try:
-                    input = []
-                    for name in reward_input_name_pop[index_index]:
-                        input.append(org_info[name])
-                    other_rewards.append(rf(*input)[0])
-                except Exception as e:
-                    print("Error in reward function", e)
-                    other_rewards.append(0.0)
-
+            other_rewards = rollout_rewards(org_info, reward_function_pop, reward_input_name_pop, invalid)
             if include_env_reward:
                 other_rewards.append(reward)
             # store the episodes
@@ -450,6 +443,8 @@ class sac_agent:
 
         t5 = time.time()
         alpha_loss = -(self.log_alpha * (log_prob + self.target_entropy).detach()).mean()
+        if not math.isfinite(alpha_loss.item()):
+            raise FloatingPointError("Non-finite SAC temperature loss")
         # use the automatically tuning
         self.alpha_optim.zero_grad()
         alpha_loss.backward()
@@ -491,6 +486,9 @@ class sac_agent:
         t9 = time.time()
         qf1_loss = (q1_value - target_q_value).pow(2).mean() +factor_weight* q1_kl_loss
         qf2_loss = (q2_value - target_q_value).pow(2).mean() +factor_weight* q2_kl_loss
+        # A finite reward can still overflow the float32 squared Bellman error.
+        if not all(math.isfinite(loss.item()) for loss in (qf1_loss, qf2_loss, total_actor_loss)):
+            raise FloatingPointError("Non-finite SAC critic or actor loss")
 
         self.qf1_optim.zero_grad()
         qf1_loss.backward()
@@ -543,11 +541,11 @@ class sac_agent:
 
                 if reward_function is not None:
                     org_info = self.eval_env._env.get_dict()
-                    input = []
-                    for name in reward_input_name:
-                        input.append(org_info[name])
-                    total_own_reward +=reward_function(*input)[0]
-
+                    try:
+                        total_own_reward += candidate_reward(org_info, reward_function, reward_input_name)
+                    except Exception as exc:
+                        print("Invalid evaluation reward:", exc)
+                        return None, None, None, None
                 episode_reward += reward
                 success_flag = success_flag or info['success']
                 if done:

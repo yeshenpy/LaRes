@@ -148,7 +148,7 @@ python LaRes_from_scratch.py \
     --RL_ucb=1 \
     --c=0.0 \
     --EA_tau=0.1 \
-    --damp=1e-1 \
+    -damp=1e-1 \
     --model=gpt-4o-mini \
     --total-timesteps=1000000 \
     --seed=1 \
@@ -171,7 +171,7 @@ python LaRes_with_init.py \
     --RL_ucb=1 \
     --c=0.0 \
     --EA_tau=0.1 \
-    --damp=1e-1 \
+    -damp=1e-1 \
     --model=gpt-4o-mini \
     --total-timesteps=1000000 \
     --seed=1 \
@@ -181,10 +181,10 @@ python LaRes_with_init.py \
 
 ### Using the Provided Scripts
 
-We provide example scripts in `run.sh` for both settings. You can uncomment and modify the commands as needed:
+`run.sh` includes examples for both settings. Each active command starts a background job. Comment out the runs you want to skip and give concurrent jobs distinct log filenames.
 
 ```bash
-# Edit run.sh to uncomment desired commands
+mkdir -p logs
 bash run.sh
 ```
 
@@ -201,17 +201,13 @@ bash run.sh
 
 ### Monitoring Training
 
-Training logs are saved to `./logs/` directory. Each run creates a subdirectory named with the experiment configuration. You can monitor training progress through:
-
-1. **WandB Dashboard**: If configured, training metrics are logged to Weights & Biases
-2. **Log Files**: Check the log files specified in `run.sh` (e.g., `./logs/1.log`)
-3. **Model Checkpoints**: Saved in `./logs/{experiment_name}/` directory
+Track metrics in Weights & Biases or check the console output redirected by `run.sh` (for example, `./logs/1.log`). The local run directory is `./logs/{seed}_{env_name}_{hash}/`, where `{hash}` is a 12-character hash of the experiment name. The full name remains visible in W&B.
 
 ### Output Files
 
-- **Reward Functions**: Generated reward function code is saved in `./logs/{experiment_name}/Iter_{LLM_iter}_Reward_Code_{index}.py`
-- **Responses**: LLM responses are saved in `./logs/{experiment_name}/Iter_{LLM_iter}_Response_{index}.txt`
-- **Model Checkpoints**: Best models are saved as `best_actor_net.pth`, `best_qf1.pth`, etc.
+- **Reward search.** The run directory contains generated functions (`Iter_*_Reward_Code_*.py`) and LLM responses (`Iter_*_Response_*.txt`).
+- **Generation checkpoints.** At each generation change, the selected policy replaces `best_actor_net.pth` and its associated critic and optimizer files in the run directory.
+- **Evaluation checkpoints.** By default, periodic evaluation writes `saved_models/{env_name}/fixed_model.pt`. The from-scratch script saves the top evaluated candidate. The initialized script saves the SAC policy. A 100% success rate for the saved policy also writes `fixed_best_model.pt`. With `--random-init`, both filenames omit `fixed_`. Use a separate `--save-dir` for each run of the same task to avoid overwriting these files.
 
 ## 📝 Adding New Tasks
 
@@ -444,6 +440,7 @@ LaRes/
 ├── models.py                   # Neural network models
 ├── replay_buffer.py            # Experience replay buffer
 ├── reward_utils.py             # Reward utility functions
+├── training_utils.py           # Shared rollout, selection and checkpoint helpers
 ├── arguments.py                # Command-line argument parser
 ├── test_generate_code.py       # Code generation testing utility
 ├── utils/
@@ -546,7 +543,7 @@ If you get `KeyError` when running a new task:
 
 If reward functions fail to generate:
 
-- Check the LLM response files in `./logs/{experiment_name}/Iter_*_Response_*.txt`
+- Check the LLM response files in `./logs/{seed}_{env_name}_{hash}/Iter_*_Response_*.txt`
 - Verify the prompt templates are correctly formatted
 - Ensure the `input_dict` contains all variables used in the reward function format
 

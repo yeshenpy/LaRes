@@ -1,4 +1,5 @@
 import copy
+import sys
 import os
 import torch
 import wandb
@@ -19,6 +20,8 @@ import numpy as np
 import random
 from arguments import get_args
 from reward_scaling import RewardTransform, update_reward_transforms
+from training_utils import (candidate_reward, dispatch_workers, install_rollout_actors, invalidate, local_run_name,
+                            rank_population, rollout_rewards, training_reports)
 from sac import sac_agent
 def file_to_string(filename):
     with open(filename, 'r') as file:
@@ -64,7 +67,8 @@ def evluate(current_index, env, Nan_Net,  actor_net, args, buffer, reward_functi
                 print(pi)
                 print(action)
                 print("Action contains NaN values.")
-                return None, None, None, None
+                invalidate(Nan_Net, current_index, "non-finite action")
+                return None, len(data_list), data_list, None
 
 
         # input the actions into the environment
@@ -72,38 +76,10 @@ def evluate(current_index, env, Nan_Net,  actor_net, args, buffer, reward_functi
         org_info = env._env.get_dict()
         Reward_recorder.add_rewards(reward)
         ep_reward += reward
-        other_rewards= []
-
-
-        for index_index, rf in enumerate(reward_function_pop):
-            if index_index in Nan_Net:
-                other_rewards.append(0.0)
-                continue
-            input = []
-            for name in reward_input_name_pop[index_index]:
-                input.append(org_info[name])
-            while True:
-                try:
-                    other_rewards.append(reward_transforms[index_index](rf(*input)[0]))
-                    break
-                except Exception as e:
-
-                    if index_index == current_index:
-                        if index_index not in Nan_Net:
-                            Nan_Net.append(index_index)
-                        return None, None, None, None
-                    else:
-                        if index_index not in Nan_Net:
-                            Nan_Net.append(index_index)
-                    other_rewards.append(0.0)
-                    with open('./logs/' + project_name + '/data.pkl', 'wb') as f:
-                        pickle.dump([org_info], f)
-                    stdout_str = str(e)
-                    break
-
-
+        other_rewards = rollout_rewards(org_info, reward_function_pop, reward_input_name_pop,
+                                        Nan_Net, reward_transforms)
         other_rewards.append(reward)
-        # store the samples
+
         buffer.add(org_info, obs, action, other_rewards, obs_, float(done))
         data_list.append(copy.deepcopy(([], obs, action, other_rewards, obs_, float(done))))
         # reassign the observations
@@ -112,6 +88,8 @@ def evluate(current_index, env, Nan_Net,  actor_net, args, buffer, reward_functi
             Reward_recorder.start_new_episode()
             Success_recorder.add_rewards(info['success'])
             Success_recorder.start_new_episode()
+    if current_index in Nan_Net:
+        return None, ep_steps, data_list, None
     return ep_reward, ep_steps, data_list, info['success']
 
 
@@ -134,6 +112,7 @@ def get_LLM_reward_function(sample_size, model, messages, temperature):
         if total_samples >= sample_size:
             break
 
+        response_cur = None
         for attempt in range(1000):
             try:
 
@@ -154,8 +133,7 @@ def get_LLM_reward_function(sample_size, model, messages, temperature):
                 print(f"Attempt {attempt + 1} failed with error: {e}")
                 time.sleep(1)
         if response_cur is None:
-            print("Code terminated due to too many failed attempts!")
-            exit()
+            raise RuntimeError("Reward generation failed after repeated API errors.")
         responses.extend(response_cur.choices)
         prompt_tokens += response_cur.usage.prompt_tokens
         total_completion_token += response_cur.usage.completion_tokens
@@ -198,10 +176,15 @@ def get_reward_functions(dir_path, LLM_iter, args, temp_org_info, suggestions, i
         messages.extend([{"role": "system", "content": provided_response}, {"role": "user", "content": code_feedback + "\n" + code_output_tip}])
     try_num = 1
     success_num = 0
-    while True:
-        if success_num == real_num:
-            break
-        responses, prompt_tokens, total_completion_token, total_token = get_LLM_reward_function(real_num*2, args.model, messages, 1.0)
+    batches = 0
+    while success_num < real_num:
+        if batches >= 5:
+            raise RuntimeError(f"Generation {LLM_iter}: only {success_num}/{real_num} valid "
+                               f"reward functions after {batches} batches")
+        batches += 1
+        remaining = real_num - success_num
+        responses, prompt_tokens, total_completion_token, total_token = get_LLM_reward_function(
+            remaining * 2, args.model, messages, 1.0)
 
         for iiii in range(len(responses)):
             response_cur = responses[iiii].message.content
@@ -228,10 +211,10 @@ def get_reward_functions(dir_path, LLM_iter, args, temp_org_info, suggestions, i
 
             code = "import numpy as np" + '\n' + "import reward_utils" + '\n'  + "from reward_utils import *" + '\n'+ code_string
 
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             temp_file_path = dir_path + "/" + timestamp + '_generated_code.py'
 
-            with open('./test_generate_code.py', 'r') as f:
+            with open('./test_generate_code.py', 'r', encoding='utf-8') as f:
                 test_code = f.read()
             with open(temp_file_path, 'w', encoding='utf-8') as f:
                 head = "import os" + "\n" +  "import sys" + "\n" + "current_dir = os.path.dirname(os.path.abspath(__file__))" + "\n" + """parent_dir = os.path.abspath(os.path.join(current_dir, "../../"))""" + "\n" + "sys.path.insert(0, parent_dir)" + "\n"
@@ -242,14 +225,15 @@ def get_reward_functions(dir_path, LLM_iter, args, temp_org_info, suggestions, i
                 f.write(test_code)
 
             filter_filepath =  dir_path +  f"/RF_{get_res_try_num}_response.txt"
+            command = [sys.executable, '-u', temp_file_path, os.path.join(dir_path, 'data.pkl')]
+            if LLM_iter > 0:
+                command.append('--require-variation')
             with open(filter_filepath, 'w') as f:
-                process = subprocess.Popen(['python', '-u', temp_file_path, dir_path + "/" + "data.pkl"], stdout=f, stderr=f)
-            process.communicate()
-
-            with open(filter_filepath, 'r') as f:
+                process = subprocess.run(command, stdout=f, stderr=f)
+            with open(filter_filepath, 'r', errors='replace') as f:
                 stdout_str = f.read()
             print(stdout_str)
-            if "Success!" not in stdout_str:
+            if process.returncode or stdout_str.splitlines()[-1:] != ["Success!"]:
                 print("Fail ", iiii , stdout_str)
                 continue
             else:
@@ -259,6 +243,7 @@ def get_reward_functions(dir_path, LLM_iter, args, temp_org_info, suggestions, i
                 pattern = r"(def\s+\w+\s*\(.*?\):[\s\S]*?)(?=\ndef\s|\Z)"
                 matches = re.findall(pattern, code_string, re.DOTALL)
                 response_list.append(response_cur)
+                code_1, code_2 = code_string, ""
                 for i, match in enumerate(matches, 1):
                     if "def compute_reward" in match.strip():
                         code_1 =  match.strip()
@@ -292,13 +277,8 @@ def get_reward_functions(dir_path, LLM_iter, args, temp_org_info, suggestions, i
                 reward_args = [arg.arg for arg in node.args.args]
                 if function_name == "compute_reward":
                     input_name = reward_args
+        # The subprocess already validated the current replay, not the initial probe.
         reward_input_name_pop.append(input_name)
-        input = []
-        for name in input_name:
-            input.append(temp_org_info[5][name])
-        print("Get input")
-        res = namespace[str(index)]["compute_reward"](*input)
-        print("Recheck ", res)
         reward_function_pop.append(namespace[str(index)]["compute_reward"])
     return reward_function_pop, reward_input_name_pop, reward_string_pop, response_list
 
@@ -355,7 +335,7 @@ if __name__ == '__main__':
     name = "Pop_size_"+str(args.pop_size)+"_elite_num_"+str(args.elite_num)+"_Total_Right_"+ str(args.model)+"_TS_"+str(args.windows_length) +"_win_rate_Q_Pi_Net_mean_std_scale_distance_1.0_fixed_elite_num_"+str(args.elite_num)+"_Inner_Loop_"+str(args.Inter_Loop_freq)+"_Buffer_transfer_"+str(args.buffer_transfer)+"_No_sugg_"+ str(args.model)+"_Right_"+str(args.Type)+"_ARes_"+str(args.LLM_freq)+"_SAC_Env_"+ str(args.pop_size) + "_" + str(args.batch_size) + "_" + str(args.env_name) + "_steps_" + str(args.total_timesteps)
     our_wandb = wandb.init(project="Ares-MetaWorld-v2", name=name)
 
-    name  = str(args.seed) + "_" + name
+    name = local_run_name(args, name)
     if not os.path.exists("./logs/" + name):
         os.makedirs("./logs/" + name)
     env = utils.make_metaworld_env(args, args.seed)
@@ -430,20 +410,24 @@ if __name__ == '__main__':
     All_buffer = replay_buffer(args.buffer_size)
     previous_print = 0
     previous_LLM = 0
-    sac_trainer._initial_exploration_and_store(All_buffer, reward_function_pop, reward_input_name_pop, exploration_policy=args.init_exploration_policy)
+    Nan_Net = []
+    sac_trainer._initial_exploration_and_store(All_buffer, reward_function_pop, reward_input_name_pop, exploration_policy=args.init_exploration_policy, invalid=Nan_Net)
 
     worker_pop = []
     for p_id in range(len(all_individual)):
 
         wok = Worker(All_buffer, p_id, args.buffer_size, memory_path, model_path, args.target_update_interval,  args.seed, parameters, queue, args.model, args.env_name, env, eval_env, args)
+        # The first rollout and the first update must use the same initial policy.
+        wok.sac_trainer.actor_net.load_state_dict(all_individual[p_id].actor_net.state_dict())
         worker_pop.append(wok)
+        # Stop polling workers if a generation fails and the parent exits.
+        wok.daemon = True
         wok.start()
 
     update_model_flag = 0
     best_log_alpha = None
     global_best_index_num = -1
     reward_refine = []
-    Nan_Net = []
     global_best_one = -1
 
 
@@ -484,16 +468,18 @@ if __name__ == '__main__':
             ea_num = len(pop)
             for index, ea_agent in enumerate(pop+ [sac_trainer]):
 
-                if index in Nan_Net:
-                    all_individual_own_rewards.append(-1000000)
-                    mean_rewards, mean_success, all_infos = -1000000, 0.0, ["Nan or Inf"]
-                else:
+                if index not in Nan_Net:
                     if index == ea_num:
                         mean_rewards, mean_success, all_infos, _ = sac_trainer._evaluate_agent(ea_agent.actor_net)
-                        all_individual_own_rewards.append(mean_rewards)
+                        mean_own_reward = mean_rewards
                     else:
-                        mean_rewards, mean_success, all_infos, mean_own_reward = sac_trainer._evaluate_agent(ea_agent.actor_net,  reward_function_pop[index], reward_input_name_pop[index])
-                        all_individual_own_rewards.append(mean_own_reward)
+                        mean_rewards, mean_success, all_infos, mean_own_reward = sac_trainer._evaluate_agent(
+                            ea_agent.actor_net, reward_function_pop[index], reward_input_name_pop[index])
+                    if mean_rewards is None:
+                        invalidate(Nan_Net, index, "invalid generation evaluation")
+                if index in Nan_Net:
+                    mean_rewards, mean_success, all_infos, mean_own_reward = -1000000, 0.0, [], -1000000
+                all_individual_own_rewards.append(mean_own_reward)
                 all_individual_success_rates.append(mean_success)
                 all_individual_rewards.append(mean_rewards)
                 all_individual_infos.append(all_infos)
@@ -502,18 +488,14 @@ if __name__ == '__main__':
             print("all_individual_success_rates", all_individual_success_rates)
             print("all_individual_rewards", all_individual_rewards)
             print("all_individual_own_rewards", all_individual_own_rewards)
-            if np.mean(all_individual_success_rates) == 0:
-                best_code_index = np.argmax(all_individual_rewards)
-                elite_index_list = np.argsort(all_individual_rewards)[-args.elite_num:][::-1]
-
-                rrrrank = np.argsort(all_individual_rewards)[::-1]
-            else:
-                best_code_index = np.argmax(all_individual_success_rates)
-                elite_index_list = np.argsort(all_individual_success_rates)[-args.elite_num:][::-1]
-                rrrrank = np.argsort(all_individual_success_rates)[::-1]
+            best_code_index, elite_index_list, rrrrank = rank_population(
+                all_individual_success_rates, all_individual_rewards, Nan_Net, args.elite_num)
             global_best_one = best_code_index
+            best_policy_reward = all_individual_rewards[best_code_index]
+            no_elite_list = [i for i in range(len(pop)) if i not in elite_index_list]
             our_wandb.log(
-                {'RL_inter_num': RL_inter_num, 'EA_inter_num': EA_inter_num, 'Best_code_index':best_code_index,'Best_policy_win_rate': np.max(all_individual_success_rates), 'Best_policy_reward': np.max(all_individual_rewards),
+                {'RL_inter_num': RL_inter_num, 'EA_inter_num': EA_inter_num, 'Best_code_index': best_code_index,
+                 'Best_policy_win_rate': all_individual_success_rates[best_code_index], 'Best_policy_reward': best_policy_reward,
                  'Best_EA_policy_win_rate': np.max(all_individual_success_rates[:ea_num]),
                  'Best_EA_policy_reward': np.max(all_individual_rewards[:ea_num]), 'LLM_generate_num': LLM_generate_num, 'time_steps': global_timesteps})
             LLM_generate_num +=1
@@ -536,27 +518,21 @@ if __name__ == '__main__':
 
             if best_code_index == len(pop):
                 # get new reward function
-                current_code_feedback = human_designed_code_feedback.format(win_rate=str(all_individual_success_rates[best_code_index]),  current_our_score=str(all_individual_rewards[-1]),  current_output= str(best_info))
+                current_code_feedback = human_designed_code_feedback.format(win_rate=str(all_individual_success_rates[best_code_index]), current_our_score=str(best_policy_reward), current_output=str(best_info))
                 temp_reward_function_pop, temp_reward_input_name_pop, temp_reward_string_pop, temp_responses_list = get_reward_functions(
                     "./logs/" + name, LLM_generate_num, args, temp_org_info, None, initial_system,
-                    initial_user, task_obs_code_string_1, criteria_code_string, task_obs_code_string_2,input_dict_string, code_output_tip, True, None, "We train the RL policy for " + str(args.LLM_freq) + " environment steps. \n"+current_code_feedback, real_num= len(pop)+1 - args.elite_num)
+                    initial_user, task_obs_code_string_1, criteria_code_string, task_obs_code_string_2,input_dict_string, code_output_tip, True, None, "We train the RL policy for " + str(args.LLM_freq) + " environment steps. \n"+current_code_feedback, real_num=len(no_elite_list))
             else:
                 current_code_feedback = code_feedback.format(
                     win_rate=str(all_individual_success_rates[best_code_index]),
-                    current_score=str(all_individual_rewards[-1]),
+                    current_score=str(best_policy_reward),
                     current_our_score=str(all_individual_own_rewards[best_code_index]), current_output=str(best_info))
 
                 # get new reward function
                 temp_reward_function_pop, temp_reward_input_name_pop, temp_reward_string_pop, temp_responses_list = get_reward_functions("./logs/" + name , LLM_generate_num, args, temp_org_info,None,initial_system,
                                                                                                      initial_user,task_obs_code_string_1,criteria_code_string, task_obs_code_string_2,
-                                                                                                     input_dict_string,code_output_tip,  False, responses_list[best_code_index] , "We train the RL policy for " + str(args.LLM_freq) + " environment steps. \n"+current_code_feedback, real_num= len(pop)+1 - args.elite_num)
+                                                                                                     input_dict_string,code_output_tip,  False, responses_list[best_code_index] , "We train the RL policy for " + str(args.LLM_freq) + " environment steps. \n"+current_code_feedback, real_num=len(no_elite_list))
 
-
-            agent_index_list = list(range(len(pop)+1))
-            no_elite_list = list(set(agent_index_list) - set(elite_index_list))
-
-            if len(pop) in no_elite_list:
-                no_elite_list.remove(len(pop))
 
             for iii, index in enumerate(no_elite_list):
                 reward_function_pop[index] = temp_reward_function_pop[iii]
@@ -584,10 +560,8 @@ if __name__ == '__main__':
                     if index_index in elite_index_list:
                         new_reward_list_dict[index_index].append(reward_list[index_index])
                     else:
-                        input = []
-                        for input_name in reward_input_name_pop[index_index]:
-                            input.append(org_info[input_name])
-                        new_reward_list_dict[index_index].append(rf(*input)[0])
+                        raw = candidate_reward(org_info, rf, reward_input_name_pop[index_index])
+                        new_reward_list_dict[index_index].append(raw)
 
                 new_reward_list_dict[args.pop_size].append(reward_list[-1])
 
@@ -616,6 +590,8 @@ if __name__ == '__main__':
                 new_curr_min = np.min(new_reward_list_dict[___])
 
                 our_wandb.log({'Scale/Individual_'+ str(___) + "_Reward_std": std_dev, 'Scale/Individual_'+ str(___) + "_Reward_mean": curr_mean,'Scale/Individual_'+ str(___) + "_Reward_max": curr_max, 'Scale/Individual_'+ str(___) + "_Reward_min": curr_min,'time_steps': global_timesteps})
+                if new_std_dev == 0:
+                    continue
                 our_wandb.log({'Scale/scale_elite_'+ str(___) + "_std": best_reward_std/new_std_dev, 'Scale/scale_expert'+ str(___) + "_std": expert_reward_std/new_std_dev, 'Scale/scale_pre_and_new' + str(___) + "_std": std_dev/new_std_dev,'Scale/Individual_' + str(___) + "_New_Reward_std": new_std_dev,
                                'Scale/Individual_' + str(___) + "_New_Reward_mean": new_curr_mean,
                                'Scale/Individual_' + str(___) + "_New_Reward_max": new_curr_max,
@@ -633,23 +609,12 @@ if __name__ == '__main__':
                     other_rewards.append(reward_list[best_code_index])
                 elif args.buffer_transfer == 0:
                     for index_index, rf in enumerate(reward_function_pop):
-                        if index_index in Nan_Net:
-                            continue
                         if index_index in elite_index_list:
                             other_rewards.append(reward_list[index_index])
                         else:
-                            input = []
-                            for input_name in reward_input_name_pop[index_index]:
-                                input.append(org_info[input_name])
-                            try:
-                                other_rewards.append(reward_transforms[index_index](rf(*input)[0]))
-                            except Exception as e:
-                                print("!!!! Big error !!! Data refresh error", e)
-                                print(index_index, reward_transforms[index_index])
-                                print(Nan_Net)
-                                exit()
-                                Nan_Net.append(index_index)
-                                other_rewards.append(0.0)
+                            # Reuse the exact values that were used to fit the transform.
+                            raw = new_reward_list_dict[index_index][data_index]
+                            other_rewards.append(reward_transforms[index_index](raw))
                     other_rewards.append(reward_list[-1])
 
                 reward_refine.append(other_rewards)
@@ -669,6 +634,7 @@ if __name__ == '__main__':
             best_log_alpha = copy.deepcopy(all_individual[best_code_index].log_alpha.detach().clone().data)
 
             print("get current best_log_alpha", best_log_alpha)
+            install_rollout_actors(all_individual, best_code_index, elite_index_list)
             global_best_index_num = elite_index_list
             print("Refresh all agent done.....")
             update_model_flag = 1
@@ -694,8 +660,8 @@ if __name__ == '__main__':
             worker_idx = TS.select_arm(Nan_Net)
 
             if worker_idx in Nan_Net:
-                print("Another big error?????", worker_idx, Nan_Net)
-                exit()
+                # All generated policies are disabled. An optional SAC worker may remain.
+                break
             if worker_idx == len(pop):
                 inter_list.append(len(pop))
                 continue
@@ -708,11 +674,10 @@ if __name__ == '__main__':
             total_inter_num +=1
 
             ep_reward, ep_steps, data_list, success = evluate(worker_idx, env, Nan_Net, ea_agent.actor_net, args, All_buffer, reward_function_pop, reward_input_name_pop, responses_list, "./logs/" + name , LLM_generate_num, reward_string_pop, name, reward_transforms)
-            if ep_reward is None:
-                Nan_Net.append(worker_idx)
-                continue
-            all_data_list +=data_list
+            all_data_list += data_list
             total_ep_reward += ep_steps
+            if ep_reward is None:
+                continue
             fitness[worker_idx] = ep_reward
 
             TS.update(worker_idx, float(success))
@@ -723,7 +688,8 @@ if __name__ == '__main__':
         RL_inter_num +=1
         all_data_list += data_list
         total_ep_reward += ep_steps
-        fitness[len(pop)] = rl_ep_reward
+        if rl_ep_reward is not None:
+            fitness[len(pop)] = rl_ep_reward
         print(global_timesteps, " RL reward", rl_ep_reward)
 
         if len(temp_best) > 0:
@@ -738,11 +704,9 @@ if __name__ == '__main__':
 
         t1 = time.time()# save data
 
-        for agent_index,  _ in enumerate(worker_pop):
-            if agent_index not in Nan_Net:
-                parameters[agent_index] = (len(All_buffer.storge), total_ep_reward,all_data_list, All_buffer.next_idx, update_model_flag, best_log_alpha, global_best_index_num, reward_refine, global_best_one)
-            else:
-                parameters[agent_index] = (len(All_buffer.storge), 0, all_data_list, All_buffer.next_idx, update_model_flag,best_log_alpha, global_best_index_num, reward_refine, global_best_one)
+        active_workers = dispatch_workers(
+            parameters, len(worker_pop), Nan_Net, All_buffer, total_ep_reward, all_data_list,
+            update_model_flag, best_log_alpha, global_best_index_num, reward_refine, global_best_one)
 
         best_log_alpha = None
         reward_refine = []
@@ -754,12 +718,12 @@ if __name__ == '__main__':
             best_EA_win_rates = []
             for index, ea_agent in enumerate(pop):
 
-                mean_rewards, mean_success, _ , _= sac_trainer._evaluate_agent(ea_agent.actor_net)
+                if index in Nan_Net:
+                    continue
+                mean_rewards, mean_success, _, _ = sac_trainer._evaluate_agent(ea_agent.actor_net)
                 if mean_rewards is None:
-                    if index not in Nan_Net:
-                        Nan_Net.append(index)
-                    mean_rewards = -100000
-                    mean_success = 0.0
+                    invalidate(Nan_Net, index, "invalid policy evaluation")
+                    continue
                 best_EA_rewards.append(mean_rewards)
                 best_EA_win_rates.append(mean_success)
 
@@ -767,18 +731,19 @@ if __name__ == '__main__':
                 agent_string = "EA_" + str(index) +"_"
                 our_wandb.log({ agent_string+'Rewards': mean_rewards, agent_string+'Success': mean_success,'time_steps': global_timesteps})
 
-            EA_best_rewards = np.max(best_EA_rewards)
-            EA_best_success = np.max(best_EA_win_rates)
-            our_wandb.log({'Nan_num':len(Nan_Net), 'EA_Rewards': EA_best_rewards, 'EA_Success': EA_best_success, 'time_steps': global_timesteps})
-            print('[{}] Frames: {}, EA Rewards: {:.3f}, Success: {:.3f}'.format(
-                datetime.now(), global_timesteps, EA_best_rewards, EA_best_success))
+            EA_best_rewards = max(best_EA_rewards, default=None)
+            EA_best_success = max(best_EA_win_rates, default=0.0)
+            if best_EA_rewards:
+                our_wandb.log({'Nan_num':len(Nan_Net), 'EA_Rewards': EA_best_rewards, 'EA_Success': EA_best_success, 'time_steps': global_timesteps})
+                print('[{}] Frames: {}, EA Rewards: {:.3f}, Success: {:.3f}'.format(
+                    datetime.now(), global_timesteps, EA_best_rewards, EA_best_success))
 
         # after collect the samples, start to update the network
         t1 = time.time()
 
-        for _ in range(len(all_individual)- len(Nan_Net)):
+        for report in training_reports(queue, len(worker_pop), active_workers, Nan_Net):
             tt = time.time()
-            agent_index, actor_state_dict, qf1_state_dict, qf2_state_dict, q1_target_state_dict, q2_target_state_dict, actor_opt_state_dict, q1_opt_state_dict, q2_opt_state_dict, qf1_loss, qf2_loss, actor_loss, alpha, alpha_loss , current_alpha, actor_fau, Q1_fau, Q2_fau , KL_loss, kl_q1_loss, kl_q2_loss, time_cost_list, total_train_time, train_sub_space_time = queue.get()
+            agent_index, actor_state_dict, qf1_state_dict, qf2_state_dict, q1_target_state_dict, q2_target_state_dict, actor_opt_state_dict, q1_opt_state_dict, q2_opt_state_dict, qf1_loss, qf2_loss, actor_loss, alpha, alpha_loss , current_alpha, actor_fau, Q1_fau, Q2_fau , KL_loss, kl_q1_loss, kl_q2_loss, time_cost_list, total_train_time, train_sub_space_time = report
 
             t2 = time.time()
 
@@ -802,24 +767,28 @@ if __name__ == '__main__':
                     {agent_string + '/Learning_Reward': fitness[agent_index],
                      'time_steps': global_timesteps})
 
-            our_wandb.log({agent_string + "_q1_KL": kl_q1_loss,  agent_string + "_q2_KL": kl_q2_loss, agent_string + "_KL": KL_loss, agent_string +'_selected_ratio': times_recorder[agent_index]/total_inter_num, 'total_inter_num':total_inter_num,agent_string + '/actor_fau': actor_fau, agent_string + '/Q1_fau': Q1_fau, agent_string + '/Q2_fau': Q2_fau, agent_string +'/Q_loss': qf1_loss, agent_string+'/Actor_loss': actor_loss, agent_string+'/Alpha_loss': alpha_loss, agent_string+'/Alpha': alpha,'time_steps': global_timesteps})
+            our_wandb.log({agent_string + "_q1_KL": kl_q1_loss,  agent_string + "_q2_KL": kl_q2_loss, agent_string + "_KL": KL_loss, agent_string +'_selected_ratio': times_recorder[agent_index]/max(total_inter_num, 1), 'total_inter_num':total_inter_num,agent_string + '/actor_fau': actor_fau, agent_string + '/Q1_fau': Q1_fau, agent_string + '/Q2_fau': Q2_fau, agent_string +'/Q_loss': qf1_loss, agent_string+'/Actor_loss': actor_loss, agent_string+'/Alpha_loss': alpha_loss, agent_string+'/Alpha': alpha,'time_steps': global_timesteps})
         print("Avg train time ", (time.time()-t1)/total_ep_reward)
         update_model_flag = 0
 
         if global_timesteps - previous_print > args.display_interval:
             previous_print = global_timesteps
             # start to do the evaluation
-            mean_rewards, mean_success, _, _ = sac_trainer._evaluate_agent(sac_trainer.actor_net)
+            if len(pop) not in Nan_Net:
+                mean_rewards, mean_success, _, _ = sac_trainer._evaluate_agent(sac_trainer.actor_net)
+                if mean_rewards is None:
+                    invalidate(Nan_Net, len(pop), "invalid SAC evaluation")
+            if len(pop) in Nan_Net:
+                if not best_EA_rewards:
+                    raise RuntimeError("No valid policy remains after evaluation.")
+                our_wandb.log({'Rewards': EA_best_rewards, 'Success': EA_best_success,
+                               'time_steps': global_timesteps})
+                continue
 
-
-            if mean_success > EA_best_success:
-                ea_better = 0.0
-            else:
-                ea_better = 1.0
-
+            ea_better = float(bool(best_EA_rewards) and EA_best_success >= mean_success)
             our_wandb.log(
                 {'EA_better_ratio': ea_better,
-                 'Rewards': np.max([mean_rewards, EA_best_rewards]), 'Success': np.max([EA_best_success, mean_success]),
+                 'Rewards': max([mean_rewards] + best_EA_rewards), 'Success': np.max([EA_best_success, mean_success]),
                  'RL_Rewards': mean_rewards, 'RL_Success': mean_success, 'T_Reward': Reward_recorder.mean,
                  'Q_loss': qf1_loss, 'Actor_loss': actor_loss, 'Alpha_loss': alpha_loss, 'Alpha': alpha,
                  'time_steps': global_timesteps})

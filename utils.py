@@ -1478,7 +1478,7 @@ reward_function_dict = {
 "basketball-v2": """def compute_reward(action, obs, _target_pos, obj_init_pos, TARGET_RADIUS, tcp_center, left_pad, right_pad, init_tcp):
     obj = obs[4:7]
     # Force target to be slightly above basketball hoop
-    target = _target_pos
+    target = _target_pos.copy()
     target[2] = 0.3
 
     # Emphasize Z error
@@ -1971,8 +1971,7 @@ def compute_reward(action, obs, _target_pos, obj_init_pos, tcp_center, left_pad,
     )"""
     ,
     "peg-insert-side-v2": """def compute_reward(init_tcp, left_pad, right_pad, action, obs, tcp_center, obj_head, obj_init_pos, peg_head_pos_init,
-                   _target_pos, TARGET_RADIUS, bottom_right_corner_collision_box_1, bottom_right_corner_collision_box_2,
-                   top_left_corner_collision_box_1, top_left_corner_collision_box_2):
+                   _target_pos, TARGET_RADIUS, brc_col_box_1, brc_col_box_2, tlc_col_box_1, tlc_col_box_2):
     obj = obs[4:7]
     tcp_opened = obs[3]
     tcp_to_obj = np.linalg.norm(obj - tcp_center)
@@ -1988,11 +1987,6 @@ def compute_reward(action, obs, _target_pos, obj_init_pos, tcp_center, left_pad,
         sigmoid="long_tail",
     )
     ip_orig = in_place
-    brc_col_box_1 = bottom_right_corner_collision_box_1
-    tlc_col_box_1 = top_left_corner_collision_box_1
-
-    brc_col_box_2 = bottom_right_corner_collision_box_2
-    tlc_col_box_2 = top_left_corner_collision_box_2
     collision_box_bottom_1 = reward_utils.rect_prism_tolerance(
         curr=obj_head, one=tlc_col_box_1, zero=brc_col_box_1
     )
@@ -2159,6 +2153,10 @@ class Worker(mp.Process):
 
           
             self.All_buffer.next_idx = next_idx
+            if train_num == 0:
+                # Acknowledge replay sync before the next batch can overwrite our inbox.
+                self.queue.put((self.p_id,))
+                continue
             mean_actor_fau = []
             mean_q1_fau = []
             mean_q2_fau = []
@@ -2166,10 +2164,20 @@ class Worker(mp.Process):
             t5 = time.time()
             # load memory
             if train_num > 0 :
-                train_time_cost_list =[]
+                train_time_cost_list = []
+                failed = False
                 for _ in range(train_num):
-                    temp_weight = 1.0
-                    qf1_loss, qf2_loss, actor_loss, alpha, alpha_loss, actor_fau, q1_fau, q2_fau, kl_loss, q1_kl_loss, q2_kl_loss , one_train_time_cost_list= self.sac_trainer._update_newtork(self.All_buffer, self.p_id, self.target_index, self.dynamic_weight,False, self.constraint_kl, temp_weight, self.elite_actor, self.elite_q1, self.elite_q2)
+                    try:
+                        result = self.sac_trainer._update_newtork(
+                            self.All_buffer, self.p_id, self.target_index, self.dynamic_weight,
+                            False, self.constraint_kl, 1.0, self.elite_actor, self.elite_q1, self.elite_q2)
+                    except FloatingPointError as exc:
+                        # The parent still expects one reply for this batch.
+                        self.queue.put((self.p_id, "nonfinite_loss", str(exc)))
+                        failed = True
+                        break
+                    (qf1_loss, qf2_loss, actor_loss, alpha, alpha_loss, actor_fau, q1_fau,
+                     q2_fau, kl_loss, q1_kl_loss, q2_kl_loss, one_train_time_cost_list) = result
 
                     train_time_cost_list.append(one_train_time_cost_list)
                     mean_actor_fau.append(actor_fau)
@@ -2179,6 +2187,8 @@ class Worker(mp.Process):
                     if _ % self.target_update_interval == 0:
                         self.sac_trainer._update_target_network(self.sac_trainer.target_qf1, self.sac_trainer.qf1)
                         self.sac_trainer._update_target_network(self.sac_trainer.target_qf2, self.sac_trainer.qf2)
+                if failed:
+                    continue
                 total_train_time = np.sum(train_time_cost_list)
                 train_sub_space_time = np.mean(train_time_cost_list, axis=0)/train_num
 
